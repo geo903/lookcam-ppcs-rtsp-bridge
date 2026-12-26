@@ -143,30 +143,66 @@ static ssize_t (*real_recvfrom)(int,void*,size_t,int,struct sockaddr*,socklen_t*
 static int g_rx_dump=0;
 static FILE* g_rx_file=NULL;
 
-/* --- live H.264 de-framer for video channel 0 --- */
+/* --- live H.264 de-framer for video channel 0 (seq-ordered, drop-corrupt) --- */
 static int g_stream=0;
 static unsigned char *g_sb=NULL; static size_t g_sblen=0, g_sbcap=0;
-static int g_last_meta=-1;
-static long g_vframes=0, g_vbytes=0;
-static void emit_frame(const unsigned char*f,size_t n){
-    for(size_t i=0;i+4<=n;i++){ if(f[i]==0&&f[i+1]==0&&f[i+2]==0&&f[i+3]==1){
-        size_t len=n-i; const unsigned char*p=f+i; size_t done=0;
-        while(done<len){ ssize_t w=write(1,p+done,len-done); if(w<=0) return; done+=w; }
-        g_vframes++; g_vbytes+=len; return; } }
+static long g_vframes=0, g_vbytes=0, g_dropped=0, g_gaps=0;
+static int g_corrupt=0;                 /* a gap happened; drop until next keyframe */
+
+/* reorder ring indexed by the 1-byte transport sequence (header byte 7) */
+#define NSLOT 256
+static unsigned char *rb_buf[NSLOT];
+static int rb_len[NSLOT], rb_cap[NSLOT], rb_valid[NSLOT];
+static int rb_next=-1, rb_ahead=0;
+
+/* emit one de-framed app frame as H.264 Annex-B (or drop it while resyncing) */
+static void emit_or_drop(const unsigned char*f,size_t n){
+    size_t i; int found=0;
+    for(i=0;i+4<=n;i++){ if(f[i]==0&&f[i+1]==0&&f[i+2]==0&&f[i+3]==1){found=1;break;} }
+    if(!found) return;
+    int nal=f[i+4]&0x1f; int key=(nal==7||nal==5);   /* SPS or IDR = resync point */
+    if(g_corrupt){ if(key) g_corrupt=0; else { g_dropped++; return; } }
+    size_t len=n-i; const unsigned char*p=f+i; size_t off=0;
+    while(off<len){ ssize_t w=write(1,p+off,len-off); if(w<=0) return; off+=w; }
+    g_vframes++; g_vbytes+=len;
 }
-static void deframe_ch0(const unsigned char*payload,size_t n){
-    if(!g_sb){ g_sbcap=4*1024*1024; g_sb=malloc(g_sbcap); }
-    if(g_sblen+n>g_sbcap) g_sblen=0; /* overflow guard */
+
+/* feed in-order app bytes to the frame splitter (frames start with 01 af af af) */
+static void assembler_feed(const unsigned char*payload,size_t n){
+    if(!g_sb){ g_sbcap=8*1024*1024; g_sb=malloc(g_sbcap); }
+    if(g_sblen+n>g_sbcap) g_sblen=0;
     memcpy(g_sb+g_sblen,payload,n); g_sblen+=n;
     for(;;){
-        size_t a=(size_t)-1;
-        for(size_t i=0;i+4<=g_sblen;i++){ if(g_sb[i]==0x01&&g_sb[i+1]==0xaf&&g_sb[i+2]==0xaf&&g_sb[i+3]==0xaf){a=i;break;} }
+        size_t a=(size_t)-1,i;
+        for(i=0;i+4<=g_sblen;i++){ if(g_sb[i]==0x01&&g_sb[i+1]==0xaf&&g_sb[i+2]==0xaf&&g_sb[i+3]==0xaf){a=i;break;} }
         if(a==(size_t)-1) return;
         size_t b=(size_t)-1;
-        for(size_t i=a+4;i+4<=g_sblen;i++){ if(g_sb[i]==0x01&&g_sb[i+1]==0xaf&&g_sb[i+2]==0xaf&&g_sb[i+3]==0xaf){b=i;break;} }
+        for(i=a+4;i+4<=g_sblen;i++){ if(g_sb[i]==0x01&&g_sb[i+1]==0xaf&&g_sb[i+2]==0xaf&&g_sb[i+3]==0xaf){b=i;break;} }
         if(b==(size_t)-1){ if(a>0){ memmove(g_sb,g_sb+a,g_sblen-a); g_sblen-=a; } return; }
-        emit_frame(g_sb+a,b-a);
+        emit_or_drop(g_sb+a,b-a);
         memmove(g_sb,g_sb+b,g_sblen-b); g_sblen-=b;
+    }
+}
+static void drain_inorder(void){
+    while(rb_valid[rb_next]){
+        assembler_feed(rb_buf[rb_next],rb_len[rb_next]);
+        rb_valid[rb_next]=0; rb_ahead--;
+        rb_next=(rb_next+1)&0xff;
+    }
+}
+/* one channel-0 transport packet (p = raw incl 8-byte header; n>8) */
+static void ch0_packet(const unsigned char*p,size_t n){
+    int s=p[7]; int pl=(int)n-8;
+    if(rb_next<0) rb_next=s;
+    if(((s-rb_next)&0xff)>=128) return;         /* already consumed (late dup) */
+    if(pl>rb_cap[s]){ free(rb_buf[s]); rb_buf[s]=malloc(pl>0?pl:1); rb_cap[s]=pl; }
+    memcpy(rb_buf[s],p+8,pl); rb_len[s]=pl;
+    if(!rb_valid[s]){ rb_valid[s]=1; rb_ahead++; }
+    drain_inorder();
+    if(rb_ahead>48 && !rb_valid[rb_next]){       /* stuck on a lost packet: skip + resync */
+        int g=0; while(!rb_valid[rb_next] && g<256){ rb_next=(rb_next+1)&0xff; g++; }
+        g_corrupt=1; g_gaps++;
+        drain_inorder();
     }
 }
 
@@ -174,10 +210,7 @@ ssize_t recvfrom(int fd,void*buf,size_t n,int fl,struct sockaddr*sa,socklen_t*sl
     if(!real_recvfrom) real_recvfrom=dlsym(RTLD_NEXT,"recvfrom");
     ssize_t r=real_recvfrom(fd,buf,n,fl,sa,sl);
     if(g_stream && r>8){ unsigned char*b=buf;
-        if(b[0]==0xf1&&b[1]==0xd0&&b[4]==0xd1&&b[5]==0x00){ /* video ch0 */
-            int meta=(b[6]<<8)|b[7];
-            if(meta!=g_last_meta){ g_last_meta=meta; deframe_ch0(b+8,(size_t)r-8); }
-        }
+        if(b[0]==0xf1&&b[1]==0xd0&&b[4]==0xd1&&b[5]==0x00) ch0_packet(b,(size_t)r);
     }
     if(g_rx_dump>=2 && r>0 && g_rx_file){ unsigned int L=(unsigned)r; fwrite(&L,4,1,g_rx_file); fwrite(buf,1,r,g_rx_file); }
     if(g_rx_dump && r>0){
@@ -333,13 +366,10 @@ int main(int argc, char **argv){
             l=sizeof(b); PPCS_Read(h,0,b,&l,40);
             l=sizeof(b); PPCS_Read(h,1,b,&l,0);
             usleep(40000);
-            if(++tick%125==0){
-                now=time(NULL); localtime_r(&now,&lt); zs=lt.tm_gmtoff; zh=zs/3600;
-                snprintf(js,sizeof(js),"{\"state\":3,\"pwd\":\"%s\",\"zone\":%ld,\"zone_s\":%ld,\"time\":%ld,\"cmd\":\"AppointDev\"}",pwd,zh,zs,(long)now);
+            if(++tick%200==0){   /* ~8s: non-disruptive status poll, like the app */
+                snprintf(js,sizeof(js),"{\"cmd\":\"GetDevStream\"}");
                 fl=frame_cmd(js,code,fr,sizeof(fr)); PPCS_Write(h,1,(const char*)fr,fl);
-                snprintf(js,sizeof(js),"{\"state\":%d,\"pwd\":\"%s\",\"stream\":%d,\"userid\":2,\"cmd\":\"OpenVideo\"}",stream,pwd,stream);
-                fl=frame_cmd(js,code,fr,sizeof(fr)); PPCS_Write(h,1,(const char*)fr,fl);
-                fprintf(stderr,"[*] keepalive; frames=%ld bytes=%ld\n",g_vframes,g_vbytes);
+                fprintf(stderr,"[*] keepalive; frames=%ld bytes=%ld dropped=%ld gaps=%ld\n",g_vframes,g_vbytes,g_dropped,g_gaps);
             }
         }
     }

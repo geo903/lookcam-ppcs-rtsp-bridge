@@ -9,9 +9,6 @@ the camera's own PPCS client library, logs in, starts the live video, and
 re-publishes it as local RTSP. It is meant for integrating **your own** camera into
 **your own** network.
 
-> You bring two things the repo deliberately does **not** contain: the camera's
-> vendor library (`libPPCS_API.so`, extracted from the app you already have) and
-> your camera's own ID / keys (kept in a git-ignored `bridge.env`).
 
 ---
 

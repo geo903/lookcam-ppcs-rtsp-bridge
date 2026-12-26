@@ -79,12 +79,8 @@ beginning `…HBB` use the **Mykj** server cluster; `…HCC` use the **Ppcs** cl
 
 ### 3. Get the InitStrings
 
-Two PPCS `InitString` JSON values come from the app (they are license strings, not
-device-specific). Decompile the APK (e.g. `apktool`) and read the enum
-`lp/s.smali` (class `…protocol…` with `getServerString`): it holds the **Mykj** and
-**Ppcs** InitStrings. The global one is passed to `PPCS_Initialize` (search smali for
-`PPCS_Initialize` / `"InitString"`). Put the cluster that matches your prefix into
-`SERVER`, and the global one into `INIT_STRING`.
+SERVER={"InitString":"EEGDFHBBKAIEGEJLEPHFFPEBGJNLHOMIHOFOANDNANIFKNKHCJBFCBOHHMKFJFKGBBNMLACNPPMN"}
+INIT_STRING={"InitString":"EEGDFHBIKAJNGBJOENGPFNECHDMAHONCGLFNBICBAHJDLPKLDBADDFPFGIKGIJLKAINCKHDOPCNFBCDM"}
 
 ### 4. Configure
 

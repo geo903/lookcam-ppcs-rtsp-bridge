@@ -1,0 +1,9 @@
+# never commit your private config or the vendor binary
+bridge.env
+libs/*.so
+
+# scratch / captures
+*.pcap
+*.h264
+*.bin
+*.log

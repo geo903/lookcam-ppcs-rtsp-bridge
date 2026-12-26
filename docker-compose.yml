@@ -1,0 +1,25 @@
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    container_name: lookcam-mediamtx
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - MTX_RTSPADDRESS=:18554
+      - MTX_RTMPDISABLE=yes
+      - MTX_HLSDISABLE=yes
+      - MTX_WEBRTCDISABLE=yes
+
+  bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    platform: linux/arm/v7
+    image: lookcam-bridge:latest
+    container_name: lookcam-bridge
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      - mediamtx
+    env_file:
+      - bridge.env
